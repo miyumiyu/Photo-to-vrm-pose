@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Photo to VRM Pose (v18)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { font-family: 'Noto Sans JP', sans-serif; overflow: hidden; background-color: #1a202c; color: white; }
+        #canvas-container { position: relative; width: 100%; height: 100vh; display: flex; }
+        #gui-container { width: 450px; padding: 20px; background: rgba(0, 0, 0, 0.9); z-index: 10; display: flex; flex-direction: column; gap: 15px; overflow-y: auto; height: 100%; border-right: 1px solid #444; }
+        #renderer-container { flex-grow: 1; position: relative; background: #333; }
+        
+        #preview-container { position: relative; width: 100%; min-height: 200px; background: #222; border-radius: 8px; border: 2px solid #555; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+        #input-image-preview { max-width: 100%; display: block; }
+        #output-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+
+        .btn { background: #3b82f6; color: white; padding: 10px; border-radius: 6px; cursor: pointer; text-align: center; transition: 0.2s; font-weight: bold; }
+        .btn:hover { background: #2563eb; }
+        .btn:disabled { background: #4b5563; cursor: not-allowed; }
+        
+        .control-group { background: #333; padding: 12px; border-radius: 8px; border: 1px solid #444; }
+        .control-label { font-size: 0.8rem; color: #aaa; margin-bottom: 4px; display: block; }
+        select { width: 100%; background: #222; color: white; padding: 8px; border-radius: 4px; border: 1px solid #555; }
+        
+        .checkbox-row { display: flex; align-items: center; gap: 10px; margin-top: 5px; }
+        .checkbox-row input { width: 18px; height: 18px; cursor: pointer; }
+        .checkbox-row label { cursor: pointer; font-size: 0.9rem; }
+
+        .log-box { 
+            background: #000; 
+            padding: 10px; 
+            border-radius: 4px; 
+            font-size: 0.7rem; 
+            color: #ccc; 
+            height: 200px; 
+            overflow-y: auto; 
+            margin-top: 10px; 
+            border: 1px solid #333; 
+            font-family: monospace; 
+            white-space: pre; 
+        }
+        .log-header { color: #88ccff; font-weight: bold; margin-top: 5px; }
+        .log-err { color: #ff8888; }
+        .log-ok { color: #88ff88; }
+
+        .loading {
+            position:absolute;
+            top:10px;
+            right:10px;
+            background:rgba(0,0,0,0.7);
+            padding:6px 10px;
+            border-radius:4px;
+            font-size:0.75rem;
+            display:none;
+        }
+    </style>
+    
+    <!-- Three.js -->
+    <script src="https://cdn.jsdelivr.net/npm/three@0.146.0/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.146.0/examples/js/loaders/GLTFLoader.js"></script>
+    
+    <!-- Three-VRM -->
+    <script src="https://unpkg.com/@pixiv/three-vrm@1.0.9/lib/three-vrm.min.js"></script>
+    
+    <!-- MediaPipe Holistic -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/holistic.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    
+    <!-- Kalidokit (Pose Solver) -->
+    <script src="https://cdn.jsdelivr.net/npm/kalidokit@1.1.5/dist/kalidokit.umd.js"></script>
+</head>
+<body>
+
+    <div id="canvas-container">
+        <div id="gui-container">
+            <h1 class="text-xl font-bold mb-2">Photo to VRM (v18)</h1>
+            <p class="text-xs text-gray-400 mb-4">
+                まずは「Kalidokitモード」で試してみて、<br>
+                おかしければ他のモードも試してください。
+            </p>
+
+            <div class="control-group">
+                <span class="control-label">計算モード</span>
+                <select id="solver-mode">
+                    <option value="kalidokit">高精度AIモード (Kalidokit)</option>
+                    <option value="geometric">幾何学モード (短縮率から計算)</option>
+                    <option value="simple2d">簡易2Dモード (見た目優先)</option>
+                </select>
+                
+                <div class="checkbox-row mt-3">
+                    <input type="checkbox" id="lock-hips" checked>
+                    <label for="lock-hips">体幹(腰・背骨)を固定する</label>
+                </div>
+            </div>
+
+            <!-- VRM Upload -->
+            <div>
+                <label class="btn block mt-2">
+                    📂 VRMファイルを選択
+                    <input type="file" id="vrm-input" accept=".vrm">
+                </label>
+                <div id="vrm-status" class="status-msg text-xs mt-1">モデル未ロード</div>
+            </div>
+
+            <!-- Image Upload -->
+            <div>
+                <label class="btn block" id="img-btn-label">
+                    📷 写真を読み込む
+                    <input type="file" id="image-input" accept="image/*" disabled>
+                </label>
+                <div id="img-status" class="status-msg text-xs mt-1">待機中...</div>
+                
+                <div id="preview-container">
+                    <img id="input-image-preview" alt="Input Preview" />
+                    <canvas id="output-canvas"></canvas>
+                </div>
+            </div>
+
+            <div>
+                <div class="text-xs font-bold text-gray-400">ログ:</div>
+                <div id="log-output" class="log-box">ログ待機中...</div>
+            </div>
+
+            <div class="mt-auto text-xs text-gray-500">
+                Powered by Three-VRM, MediaPipe, Kalidokit
+            </div>
+        </div>
+
+        <div id="renderer-container">
+            <div id="loading" class="loading">AIモデル読込中 / 解析中...</div>
+        </div>
+    </div>
+
+    <script>
+        // --- Logger ---
+        const logBox = document.getElementById('log-output');
+        function log(msg, type='info') {
+            const line = document.createElement('div');
+            line.innerHTML = msg;
+            if(type === 'header') line.className = 'log-header';
+            if(type === 'error')  line.className = 'log-err';
+            if(type === 'ok')     line.className = 'log-ok';
+            logBox.appendChild(line);
+            logBox.scrollTop = logBox.scrollHeight;
+        }
+        function clearLog() { logBox.innerHTML = ''; }
+
+        // --- Globals ---
+        let scene, camera, renderer, clock;
+        let currentVrm = null;
+        let holistic;
+        
+        // UI Elements
+        const modeSelect    = document.getElementById('solver-mode');
+        const lockHipsCheck = document.getElementById('lock-hips');
+
+        const vrmInput   = document.getElementById('vrm-input');
+        const vrmStatus  = document.getElementById('vrm-status');
+        const imageInput = document.getElementById('image-input');
+        const imgBtnLabel = document.getElementById('img-btn-label');
+
+        const previewImg  = document.getElementById('input-image-preview');
+        const outputCanvas = document.getElementById('output-canvas');
+        const canvasCtx   = outputCanvas.getContext('2d');
+        const imgStatus   = document.getElementById('img-status');
+        const loadingEl   = document.getElementById('loading');
+
+        // --- Scene ---
+        function initScene() {
+            const container = document.getElementById('renderer-container');
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x222222);
+
+            camera = new THREE.PerspectiveCamera(30, container.clientWidth / container.clientHeight, 0.1, 100);
+            camera.position.set(0.0, 1.4, 3.0);
+            
+            const light = new THREE.DirectionalLight(0xffffff);
+            light.position.set(1.0, 1.0, 1.0).normalize();
+            scene.add(light);
+            const ambientLight = new THREE.AmbientLight(0x404040);
+            scene.add(ambientLight);
+
+            const gridHelper = new THREE.GridHelper(10, 10);
+            scene.add(gridHelper);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(container.clientWidth, container.clientHeight);
+            renderer.outputEncoding = THREE.sRGBEncoding;
+            container.appendChild(renderer.domElement);
+
+            // 簡易オービット
+            let isDragging = false;
+            let previousMousePosition = { x: 0, y: 0 };
+            renderer.domElement.addEventListener('mousedown', () => isDragging = true);
+            renderer.domElement.addEventListener('mouseup', () => isDragging = false);
+            renderer.domElement.addEventListener('mouseleave', () => isDragging = false);
+            renderer.domElement.addEventListener('mousemove', (e) => {
+                if(isDragging) {
+                    const deltaMove = { x: e.offsetX - previousMousePosition.x, y: e.offsetY - previousMousePosition.y };
+                    const deltaRotationQuaternion = new THREE.Quaternion()
+                        .setFromEuler(new THREE.Euler(0, deltaMove.x * -0.01, 0, 'XYZ'));
+                    scene.quaternion.multiplyQuaternions(deltaRotationQuaternion, scene.quaternion);
+                }
+                previousMousePosition = { x: e.offsetX, y: e.offsetY };
+            });
+
+            window.addEventListener('resize', () => {
+                camera.aspect = container.clientWidth / container.clientHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(container.clientWidth, container.clientHeight);
+            });
+
+            clock = new THREE.Clock();
+            animate();
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const delta = clock.getDelta();
+            if (currentVrm) currentVrm.update(delta);
+            renderer.render(scene, camera);
+        }
+
+        // --- VRM読み込み ---
+        vrmInput.addEventListener('change', (event) => {
+            const file = event.target.files[0];
+            if (!file) return;
+            
+            clearLog();
+            log(`VRM読込: ${file.name}`, 'header');
+            vrmStatus.textContent = "Loading...";
+            
+            const blob = new Blob([file], { type: "application/octet-stream" });
+            const url = URL.createObjectURL(blob);
+            const loader = new THREE.GLTFLoader();
+            loader.register((parser) => new THREE_VRM.VRMLoaderPlugin(parser));
+
+            loader.load(url, (gltf) => {
+                const vrm = gltf.userData.vrm;
+                if (currentVrm) {
+                    scene.remove(currentVrm.scene);
+                    THREE_VRM.VRMUtils.deepDispose(currentVrm.scene);
+                }
+                currentVrm = vrm;
+                scene.add(vrm.scene);
+                vrm.scene.rotation.y = Math.PI;
+
+                imageInput.disabled = false;
+                imgBtnLabel.querySelector('input').disabled = false;
+                vrmStatus.textContent = "OK: " + file.name;
+                log("VRMロード成功", 'ok');
+            }, undefined, (e) => {
+                console.error(e);
+                log("エラー: VRMロード失敗", 'error');
+                vrmStatus.textContent = "VRMロード失敗";
+            });
+        });
+
+        // --- MediaPipe Holistic 初期化 ---
+        async function initMediaPipe() {
+            loadingEl.style.display = 'block';
+            holistic = new Holistic({
+                locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/holistic@0.5.1675471629/${file}`
+            });
+            
+            holistic.setOptions({
+                modelComplexity: 2,
+                staticImageMode: true,
+                smoothLandmarks: true,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+            holistic.onResults(onHolisticResults);
+            setTimeout(() => loadingEl.style.display = 'none', 1000);
+        }
+
+        function triggerProcess() {
+            if(imageInput.files.length > 0) processImage(imageInput.files[0]);
+        }
+
+        imageInput.addEventListener('change', (e) => {
+            if(e.target.files.length > 0) processImage(e.target.files[0]);
+        });
+        modeSelect.addEventListener('change', triggerProcess);
+        lockHipsCheck.addEventListener('change', triggerProcess);
+
+        async function processImage(file) {
+            if(!currentVrm) { alert("先にVRMをロードしてください"); return; }
+            clearLog();
+            log(`画像解析開始...`, 'header');
+            imgStatus.textContent = "解析中...";
+            loadingEl.style.display = 'block';
+
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                previewImg.src = e.target.result;
+                previewImg.onload = async () => {
+                    previewImg.style.display = 'block';
+
+                    outputCanvas.width  = previewImg.naturalWidth;
+                    outputCanvas.height = previewImg.naturalHeight;
+
+                    try {
+                        if (holistic && typeof holistic.reset === 'function') {
+                            holistic.reset();
+                        }
+                        await holistic.send({image: previewImg});
+                        loadingEl.style.display = 'none';
+                        imgStatus.textContent = "解析完了";
+                    } catch (err) {
+                        console.error(err);
+                        log("Holisticエラー: " + err.message, 'error');
+                        loadingEl.style.display = 'none';
+                        imgStatus.textContent = "解析失敗";
+                    }
+                };
+            };
+            reader.readAsDataURL(file);
+        }
+
+        // --- VRMボーン取得ユーティリティ ---
+        function getHumanoidBone(boneName) {
+            if (!currentVrm || !currentVrm.humanoid) {
+                log("humanoid なし", "error");
+                return null;
+            }
+            let node = currentVrm.humanoid.getNormalizedBoneNode(boneName);
+            if (!node && typeof currentVrm.humanoid.getBoneNode === "function") {
+                node = currentVrm.humanoid.getBoneNode(boneName);
+            }
+            if (!node) {
+                log(`ボーン見つからず: ${boneName}`, "error");
+            }
+            return node;
+        }
+
+        // --- Holistic 結果ハンドラ ---
+        function onHolisticResults(results) {
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, outputCanvas.width, outputCanvas.height);
+            if(results.poseLandmarks) {
+                drawConnectors(canvasCtx, results.poseLandmarks, POSE_CONNECTIONS, {color: '#00FF00', lineWidth: 4});
+                drawLandmarks(canvasCtx, results.poseLandmarks, {color: '#FF0000', lineWidth: 2});
+            }
+            canvasCtx.restore();
+
+            if (!currentVrm || !results.poseLandmarks) {
+                log("Poseデータなし: スキップ");
+                return;
+            }
+
+            resetBones();
+
+            const mode = modeSelect.value;
+            log(`モード: ${mode}`);
+            
+            if (mode === 'geometric') {
+                solveGeometric(results.poseLandmarks);
+            } else if (mode === 'simple2d') {
+                solveSimple2D(results.poseLandmarks);
+            } else {
+                solveKalidokit(results);
+            }
+        }
+
+        function resetBones() {
+            const bones = [
+                'rightUpperArm','rightLowerArm',
+                'leftUpperArm','leftLowerArm',
+                'spine','chest','hips',
+                'rightUpperLeg','rightLowerLeg',
+                'leftUpperLeg','leftLowerLeg'
+            ];
+            bones.forEach(name => {
+                const node = getHumanoidBone(name);
+                if(node) node.quaternion.identity();
+            });
+        }
+
+        function applyAxisAngle(boneName, axis, angle) {
+            const node = getHumanoidBone(boneName);
+            if(!node) return;
+            const vec =
+                axis === 'x' ? new THREE.Vector3(1,0,0) :
+                axis === 'y' ? new THREE.Vector3(0,1,0) :
+                               new THREE.Vector3(0,0,1);
+            node.quaternion.setFromAxisAngle(vec, angle);
+        }
+
+        // --- Geometric Solver ---
+        function solveGeometric(landmarks) {
+            log("幾何学モード適用");
+            const lm = (idx) => landmarks[idx];
+            const dist = (p1, p2) => Math.hypot(p2.x - p1.x, p2.y - p1.y);
+
+            const processArm = (shoulderIdx, elbowIdx, wristIdx, isLeft) => {
+                const shoulder = lm(shoulderIdx);
+                const elbow    = lm(elbowIdx);
+                const wrist    = lm(wristIdx);
+                if(!shoulder || !elbow || !wrist) return;
+
+                const upperDy = elbow.y - shoulder.y;
+                const upperDx = elbow.x - shoulder.x;
+                let upperAngle = Math.atan2(upperDy, upperDx);
+
+                let zRotUpper = isLeft ? (upperAngle - Math.PI) : upperAngle;
+                zRotUpper = -zRotUpper;
+
+                const lenUpper = dist(shoulder, elbow);
+                const lenLower = dist(elbow, wrist);
+                if (lenUpper < 1e-6 || lenLower < 1e-6) return;
+
+                let ratio = lenLower / lenUpper;
+                ratio = Math.max(0, Math.min(1, ratio));
+                const depthAngle = Math.acos(ratio); 
+
+                const lowerDy = wrist.y - elbow.y;
+                const lowerDx = wrist.x - elbow.x;
+                const absLowerAngle = Math.atan2(lowerDy, lowerDx);
+                let planarBend = absLowerAngle - upperAngle;
+                while(planarBend > Math.PI)  planarBend -= Math.PI*2;
+                while(planarBend < -Math.PI) planarBend += Math.PI*2;
+
+                const boneUpper = isLeft ? 'leftUpperArm' : 'rightUpperArm';
+                const boneLower = isLeft ? 'leftLowerArm' : 'rightLowerArm';
+
+                applyAxisAngle(boneUpper, 'z', zRotUpper);
+
+                const nodeLower = getHumanoidBone(boneLower);
+                if(nodeLower) {
+                    const qZ     = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,0,1), -planarBend);
+                    const qDepth = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,1,0), depthAngle);
+                    const finalQ = qZ.multiply(qDepth);
+                    nodeLower.quaternion.copy(finalQ);
+                }
+            };
+            
+            processArm(11, 13, 15, true);  // Left
+            processArm(12, 14, 16, false); // Right
+            
+            log("幾何学計算完了", "ok");
+        }
+
+        // --- Simple 2D Solver ---
+        function solveSimple2D(landmarks) {
+            const lm = (idx) => landmarks[idx];
+
+            if(lm(12) && lm(14)) {
+                let angle = Math.atan2(lm(14).y - lm(12).y, lm(14).x - lm(12).x);
+                applyAxisAngle('rightUpperArm', 'z', -angle);
+            }
+            if(lm(14) && lm(16)) {
+                let angle  = Math.atan2(lm(16).y - lm(14).y, lm(16).x - lm(14).x);
+                let angleU = Math.atan2(lm(14).y - lm(12).y, lm(14).x - lm(12).x);
+                applyAxisAngle('rightLowerArm', 'z', -(angle - angleU));
+            }
+            if(lm(11) && lm(13)) {
+                let angle = Math.atan2(lm(13).y - lm(11).y, lm(13).x - lm(11).x);
+                applyAxisAngle('leftUpperArm', 'z', -(angle - Math.PI));
+            }
+            if(lm(13) && lm(15)) {
+                let angle  = Math.atan2(lm(15).y - lm(13).y, lm(15).x - lm(13).x);
+                let angleU = Math.atan2(lm(13).y - lm(11).y, lm(13).x - lm(11).x);
+                applyAxisAngle('leftLowerArm', 'z', -(angle - angleU));
+            }
+            log("簡易2D計算完了", "ok");
+        }
+
+        // --- Kalidokit Solver ---
+        function solveKalidokit(results) {
+            const pose2D = results.poseLandmarks;
+            const pose3D = results.poseWorldLandmarks || null;
+
+            try {
+                const poseRig = Kalidokit.Pose.solve(
+                    pose3D,
+                    pose2D,
+                    {
+                        runtime: "mediapipe",
+                        imageSize: {
+                            width:  previewImg.naturalWidth  || outputCanvas.width,
+                            height: previewImg.naturalHeight || outputCanvas.height
+                        },
+                        enableLegs: true
+                    }
+                );
+
+                if(!poseRig) {
+                    log("Kalidokit: 結果なし", "error");
+                    return;
+                }
+
+                log(`RightUpperArm rot: (${poseRig.RightUpperArm.rotation.x.toFixed(2)}, ${poseRig.RightUpperArm.rotation.y.toFixed(2)}, ${poseRig.RightUpperArm.rotation.z.toFixed(2)})`);
+
+                const lockHips = lockHipsCheck.checked;
+
+                if(!lockHips) {
+                    applyRig("Hips",  poseRig.Hips,   0.7);
+                    applyRig("Spine", poseRig.Spine,  0.5);
+                    applyRig("Chest", poseRig.Chest || poseRig.Spine, 0.3);
+                }
+
+                applyRig("RightUpperArm", poseRig.RightUpperArm, 1.0);
+                applyRig("RightLowerArm", poseRig.RightLowerArm, 1.0);
+                applyRig("LeftUpperArm",  poseRig.LeftUpperArm,  1.0);
+                applyRig("LeftLowerArm",  poseRig.LeftLowerArm,  1.0);
+                
+                if(!lockHips) {
+                    applyRig("RightUpperLeg", poseRig.RightUpperLeg, 1.0);
+                    applyRig("RightLowerLeg", poseRig.RightLowerLeg, 1.0);
+                    applyRig("LeftUpperLeg",  poseRig.LeftUpperLeg,  1.0);
+                    applyRig("LeftLowerLeg",  poseRig.LeftLowerLeg,  1.0);
+                }
+
+                log("Kalidokit計算完了", "ok");
+            } catch(e) {
+                console.error(e);
+                log("Kalidokitエラー: " + e.message, 'error');
+            }
+        }
+
+        function applyRig(kBone, src, damper=1) {
+            if(!src || !currentVrm) return;
+
+            const rot = src.rotation || src;
+
+            if (
+                rot.x == null || rot.y == null || rot.z == null ||
+                Number.isNaN(rot.x) || Number.isNaN(rot.y) || Number.isNaN(rot.z)
+            ) {
+                log(`skip ${kBone}: invalid rot`, "error");
+                return;
+            }
+
+            const vBone = kBone.charAt(0).toLowerCase() + kBone.slice(1);
+            const node = getHumanoidBone(vBone);
+            if(!node) return;
+            
+            const e = new THREE.Euler(
+                rot.x * damper,
+                rot.y * damper,
+                rot.z * damper,
+                rot.rotationOrder || "XYZ"
+            );
+            const q = new THREE.Quaternion().setFromEuler(e);
+            node.quaternion.slerp(q, 1.0);
+        }
+
+        initScene();
+        initMediaPipe();
+    </script>
+</body>
+</html>
